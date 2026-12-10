@@ -4,6 +4,7 @@ docs/superpowers/
 .venv/
 __pycache__/
 .pytest_cache/
+.ruff_cache/
 *.py[codz]
 *$py.class
 *.egg-info
