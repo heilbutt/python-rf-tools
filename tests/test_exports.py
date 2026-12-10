@@ -10,11 +10,15 @@ import rf_tools
 # public-looking top-level names that are intentionally not exported
 NOT_EXPORTED = {'logger'}
 
-SUBMODULES = [
-    importlib.import_module(f'rf_tools.{info.name}')
-    for info in pkgutil.iter_modules(rf_tools.__path__)
-    if not info.name.startswith('_')
+# all public modules and subpackages, recursively (e.g. `rf_tools.io` and `rf_tools.io.cst`)
+MODULES = [
+    importlib.import_module(info.name)
+    for info in pkgutil.walk_packages(rf_tools.__path__, prefix='rf_tools.')
+    if not any(part.startswith('_') for part in info.name.split('.'))
 ]
+# plain modules define their public names, subpackages only re-export them
+SUBMODULES = [m for m in MODULES if not hasattr(m, '__path__')]
+SUBPACKAGES = [m for m in MODULES if hasattr(m, '__path__')]
 
 
 def _public_top_level_names(module) -> set[str]:
@@ -40,7 +44,7 @@ def test_package_all_has_no_duplicates():
     assert not duplicates, f'Duplicate names in `rf_tools.__all__`: {duplicates}'
 
 
-@pytest.mark.parametrize('module', SUBMODULES, ids=lambda m: m.__name__)
+@pytest.mark.parametrize('module', MODULES, ids=lambda m: m.__name__)
 def test_submodule_defines_all(module):
     assert hasattr(module, '__all__'), f'`{module.__name__}` has no `__all__`'
 
@@ -53,7 +57,15 @@ def test_submodule_all_matches_public_names(module):
     assert not defined - exported, f'Public in `{module.__name__}` but missing from its `__all__`: {defined - exported}'
 
 
-@pytest.mark.parametrize('module', SUBMODULES, ids=lambda m: m.__name__)
+@pytest.mark.parametrize('module', MODULES, ids=lambda m: m.__name__)
 def test_submodule_exported_by_package(module):
     missing = set(module.__all__) - set(rf_tools.__all__)
     assert not missing, f'Names from `{module.__name__}` not re-exported by `rf_tools`: {missing}'
+
+
+@pytest.mark.parametrize('package', SUBPACKAGES, ids=lambda m: m.__name__)
+def test_subpackage_all_is_union_of_submodules(package):
+    children = [m for m in MODULES if m.__name__.rpartition('.')[0] == package.__name__]
+    assert children, f'`{package.__name__}` has no public submodules'
+    expected = set().union(*(m.__all__ for m in children))
+    assert set(package.__all__) == expected

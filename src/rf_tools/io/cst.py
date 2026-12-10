@@ -6,14 +6,14 @@ from pathlib import Path
 
 import numpy as np
 
-from .units import PREFIXES
+from ..units import PREFIXES
 
-logger = logging.getLogger(__name__) # rf_tools.cst
+logger = logging.getLogger(__name__) # rf_tools.io.cst
 
 from collections.abc import Iterable
 from typing import Literal, overload
 
-from .utils import Complex1dArray, Real1dArray
+from ..utils import Complex1dArray, Real1dArray
 
 __all__ = [
     'CstAsciiParseError',

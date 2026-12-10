@@ -3,8 +3,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from rf_tools.cst import (
-    CstAsciiParseError, CstAsciiUnitParseError, get_quantity_from_cst_ascii
+from rf_tools.io.cst import (
+    CstAsciiParseError,
+    CstAsciiUnitParseError,
+    get_quantity_from_cst_ascii,
 )
 
 REAL_IMAG_HEADER = '#"Frequency / GHz"\t"Z [Re] / Ohm"\t"Z [Im] / Ohm"\n'
