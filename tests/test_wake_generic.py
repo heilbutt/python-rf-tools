@@ -2,13 +2,14 @@ from math import pi, sqrt
 
 import numpy as np
 import pytest
-from scipy.special import erf
+from scipy.special import erf, erfcx
 
 from rf_tools.utils import AccuracyWarning
 from rf_tools.wake import (
     LongitudinalResonator,
     convolve_wake,
     get_impedance_from_wake,
+    get_loss_factor_from_wake,
     get_wake_from_impedance,
 )
 
@@ -195,3 +196,48 @@ def test_convolve_wake_rejects_invalid_input():
         convolve_wake(t, w, target_sigma=STEP_SIGMA, wake_sigma=STEP_SIGMA)
     with pytest.raises(ValueError):
         convolve_wake(np.array([0.0, 1.0, 3.0]) * DT, np.ones(3), target_sigma=STEP_SIGMA)
+
+
+# --- get_loss_factor_from_wake ---
+
+DECAY_RATE = 1 / (3 * STEP_SIGMA) # 1/s
+
+
+def decaying_wake() -> tuple[np.ndarray, np.ndarray]:
+    t = np.arange(0, 40 / DECAY_RATE, STEP_SIGMA / 20)
+    w = np.exp(-DECAY_RATE * t)
+    w[0] /= 2 # fundamental beam-loading theorem
+    return t, w
+
+
+def decaying_wake_loss_factor(sigma: float) -> float:
+    # k = int_0^inf W(tau) g(tau) dtau, g: autocorrelation of the Gaussian bunch (variance 2 sigma^2)
+    return erfcx(DECAY_RATE * sigma) / 2
+
+
+@pytest.mark.parametrize('sigma', [STEP_SIGMA, 3 * STEP_SIGMA, 10 * STEP_SIGMA])
+def test_loss_factor_from_wake_function(sigma):
+    t, w = decaying_wake()
+    k = get_loss_factor_from_wake(t, w, target_sigma=sigma)
+    assert k == pytest.approx(decaying_wake_loss_factor(sigma), rel=1e-4)
+
+
+def test_loss_factor_from_wake_potential_of_shorter_bunch():
+    t, w = decaying_wake()
+    t1, w1 = convolve_wake(t, w, target_sigma=2 * STEP_SIGMA)
+    k = get_loss_factor_from_wake(t1, w1, target_sigma=5 * STEP_SIGMA, wake_sigma=2 * STEP_SIGMA)
+    assert k == pytest.approx(decaying_wake_loss_factor(5 * STEP_SIGMA), rel=1e-4)
+
+
+def test_loss_factor_from_wake_potential_at_target_bunch_length():
+    # no convolution required
+    t, w = decaying_wake()
+    t1, w1 = convolve_wake(t, w, target_sigma=2 * STEP_SIGMA)
+    k = get_loss_factor_from_wake(t1, w1, target_sigma=2 * STEP_SIGMA, wake_sigma=2 * STEP_SIGMA)
+    assert k == pytest.approx(decaying_wake_loss_factor(2 * STEP_SIGMA), rel=1e-4)
+
+
+def test_loss_factor_from_wake_rejects_shorter_target_bunch_length():
+    t, w = decaying_wake()
+    with pytest.raises(ValueError):
+        get_loss_factor_from_wake(t, w, target_sigma=STEP_SIGMA, wake_sigma=2 * STEP_SIGMA)

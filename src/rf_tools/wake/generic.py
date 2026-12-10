@@ -13,6 +13,7 @@ logger = logging.getLogger(__name__) # rf_tools.wake.generic
 __all__ = [
     'convolve_wake',
     'get_impedance_from_wake',
+    'get_loss_factor_from_wake',
     'get_wake_from_impedance'
 ]
 
@@ -116,3 +117,24 @@ def convolve_wake(
         t_convolved, # s
         w_convolved # V/C (same unit as wake array)
     )
+
+
+def get_loss_factor_from_wake(
+    t: Real1dArray, # s
+    w: Real1dArray, # V/C (typically)
+    target_sigma: float, # s
+    wake_sigma: float = 0 # s
+) -> float:
+
+    # wake potential of a Gaussian bunch with `target_sigma`
+    if target_sigma == wake_sigma: # already at the target bunch length
+        t_potential, w_potential = t, w
+    else:
+        t_potential, w_potential = convolve_wake(
+            t, w, target_sigma=target_sigma, wake_sigma=wake_sigma
+        )
+
+    # convention: positive wake is decelerating <-> positive loss factor
+    k = GaussianBunch(charge=1, sigma=target_sigma).get_loss_factor(t_potential, w_potential)
+
+    return k # V/C (same unit as wake array)
