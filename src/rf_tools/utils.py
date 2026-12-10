@@ -7,8 +7,8 @@ __all__ = [
     'normalize_array',
 ]
 
-Real1dArray: type = np.ndarray[tuple[int], np.dtype[np.floating]]
-Complex1dArray: type = np.ndarray[tuple[int], np.dtype[np.complexfloating]]
+type Real1dArray = np.ndarray[tuple[int], np.dtype[np.floating]]
+type Complex1dArray = np.ndarray[tuple[int], np.dtype[np.complexfloating]]
 
 
 class AccuracyWarning(UserWarning):

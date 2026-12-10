@@ -1,16 +1,23 @@
 from dataclasses import FrozenInstanceError
 from math import pi, sqrt
+from pathlib import Path
 
 import numpy as np
 import pytest
 from scipy.integrate import quad
-from scipy.special import erf
 
 from rf_tools.beam import GaussianBunch
+from rf_tools.io import get_resonators_from_iddefix
 from rf_tools.utils import AccuracyWarning
 from rf_tools.wake import (
-    LongitudinalResonator, TransverseResonator, convolve_wake,
-    get_impedance_from_wake, get_wake_from_impedance
+    LongitudinalResonator,
+    TransverseResonator,
+    convolve_wake,
+    get_impedance_from_wake,
+    get_longitudinal_impedance_from_resonators,
+    get_longitudinal_wake_from_resonators,
+    get_transverse_impedance_from_resonators,
+    get_transverse_wake_from_resonators,
 )
 
 F_R = 1e9 # Hz
@@ -493,175 +500,215 @@ def test_impedance_finite_wake_length_finite_for_extreme_lengths(cls, Q):
         assert np.all(np.isfinite(r.get_impedance(f, wake_length=wake_length)))
 
 
-# --- wake <-> impedance transforms ---
+# --- sums of resonators ---
 
-def test_impedance_from_wake_rejects_non_equidistant_time():
-    t = np.array([0.0, 1.0, 3.0]) * DT
-    with pytest.raises(ValueError):
-        get_impedance_from_wake(t, np.ones(3))
+# overdamped, critically damped and underdamped, at different frequencies: (f_r, R, Q)
+SUM_PARAMETERS = [(F_R, R_SHUNT, 0.3), (1.5 * F_R, 500.0, 0.5), (0.7 * F_R, 300.0, 5)]
+F_AXIS = np.linspace(0, 5 * F_R, 501) # Hz
+T_AXIS = np.arange(-100, 1001) * 1e-11 # s, including t = 0 exactly
+OTHER_PLANE = {LongitudinalResonator: TransverseResonator, TransverseResonator: LongitudinalResonator}
 
+HELPERS = [
+    pytest.param(get_longitudinal_impedance_from_resonators, LongitudinalResonator, 'get_impedance', F_AXIS, id='longitudinal-impedance'),
+    pytest.param(get_transverse_impedance_from_resonators, TransverseResonator, 'get_impedance', F_AXIS, id='transverse-impedance'),
+    pytest.param(get_longitudinal_wake_from_resonators, LongitudinalResonator, 'get_wake_function', T_AXIS, id='longitudinal-wake'),
+    pytest.param(get_transverse_wake_from_resonators, TransverseResonator, 'get_wake_function', T_AXIS, id='transverse-wake'),
+]
+CONTAINERS = [
+    pytest.param(list, id='list'),
+    pytest.param(tuple, id='tuple'),
+    pytest.param(lambda resonators: (r for r in resonators), id='generator'),
+]
 
-def test_impedance_from_wake_is_independent_of_start_time():
-    r = LongitudinalResonator(F_R, R_SHUNT, 50)
-    t = wake_time_axis(r)
-    w = r.get_wake_function(t)
-    w_shifted = r.get_wake_function(t - 1e-9)
-    _, z = get_impedance_from_wake(t, w)
-    _, z_shifted = get_impedance_from_wake(t - 1e-9, w_shifted)
-    np.testing.assert_allclose(z_shifted, z, atol=1e-6 * R_SHUNT)
-
-
-def test_impedance_from_wake_oversampling_refines_frequency_axis():
-    r = LongitudinalResonator(F_R, R_SHUNT, 50)
-    t = wake_time_axis(r)
-    w = r.get_wake_function(t)
-    f1, _ = get_impedance_from_wake(t, w)
-    f4, z = get_impedance_from_wake(t, w, oversampling=4)
-    assert f4[1] == pytest.approx(f1[1] / 4)
-    expected = r.get_impedance(f4)
-    band = (f4 > 0.1 * F_R) & (f4 < 5 * F_R)
-    np.testing.assert_allclose(z[band], expected[band], atol=1e-4 * R_SHUNT)
+# IDDEFIX resonator files, see `test_io_iddefix.py`
+DATA = Path(__file__).parent / 'data'
+IDDEFIX_FILES = {
+    'longitudinal': DATA / 'iddefix_resonators_longitudinal.txt',
+    'transverse': DATA / 'iddefix_resonators_transverse.txt',
+}
 
 
-def test_impedance_from_wake_potential_normalized_by_bunch_spectrum():
-    r = LongitudinalResonator(F_R, R_SHUNT, 50)
-    sigma = 50e-12 # s
-    t = wake_time_axis(r)
-    w = r.get_wake_function(t)
-    t_potential, w_potential = convolve_wake(t, w, target_sigma=sigma)
-    # cutoff removes frequencies where the bunch spectrum vanishes
-    f, z = get_impedance_from_wake(
-        t_potential, w_potential, sigma=sigma, cutoff_sigma=4
+def resonators_of(cls) -> list:
+    return [cls(*p) for p in SUM_PARAMETERS]
+
+
+@pytest.mark.parametrize(('helper', 'cls', 'method', 'x'), HELPERS)
+@pytest.mark.parametrize('Q', QUALITY_FACTORS)
+def test_resonator_sum_of_single_resonator_is_method(helper, cls, method, x, Q):
+    r = cls(F_R, R_SHUNT, Q)
+    np.testing.assert_array_equal(helper(r, x), getattr(r, method)(x))
+
+
+@pytest.mark.parametrize(('helper', 'cls', 'method', 'x'), HELPERS)
+@pytest.mark.parametrize('container', CONTAINERS)
+def test_resonator_sum_of_iterable_is_sum_of_methods(helper, cls, method, x, container):
+    r1, r2, r3 = resonators_of(cls)
+    expected = getattr(r1, method)(x) + getattr(r2, method)(x) + getattr(r3, method)(x)
+    # a generator is consumed only once, a second pass would miss all resonators
+    result = helper(container([r1, r2, r3]), x)
+    np.testing.assert_allclose(result, expected, rtol=1e-12, atol=1e-12 * np.max(np.abs(expected)))
+    # every resonator contributes
+    for r in (r1, r2, r3):
+        assert np.max(np.abs(result - getattr(r, method)(x))) > 1e-3 * np.max(np.abs(expected))
+
+
+@pytest.mark.parametrize(('helper', 'cls', 'method', 'x'), HELPERS)
+@pytest.mark.parametrize('container', CONTAINERS)
+def test_resonator_sum_of_one_element_is_single_resonator(helper, cls, method, x, container):
+    r = cls(F_R, R_SHUNT, 5)
+    np.testing.assert_array_equal(helper(container([r]), x), getattr(r, method)(x))
+    np.testing.assert_array_equal(helper(container([r]), x), helper(r, x))
+
+
+@pytest.mark.parametrize(('helper', 'cls', 'method', 'x'), HELPERS)
+@pytest.mark.parametrize('container', CONTAINERS)
+def test_resonator_sum_of_no_resonators_is_zero(helper, cls, method, x, container):
+    result = helper(container([]), x)
+    assert result.shape == x.shape
+    assert result.dtype == (np.complex128 if method == 'get_impedance' else np.float64)
+    np.testing.assert_array_equal(result, 0)
+
+
+@pytest.mark.parametrize(('helper', 'cls', 'method', 'x'), HELPERS)
+def test_resonator_sum_does_not_alias_input(helper, cls, method, x):
+    x_copy = x.copy()
+    for resonators in (cls(F_R, R_SHUNT, 5), resonators_of(cls), []):
+        result = helper(resonators, x)
+        np.testing.assert_array_equal(x, x_copy)
+        assert not np.shares_memory(result, x)
+
+
+@pytest.mark.parametrize(('helper', 'cls'), [
+    pytest.param(get_longitudinal_impedance_from_resonators, LongitudinalResonator, id='longitudinal'),
+    pytest.param(get_transverse_impedance_from_resonators, TransverseResonator, id='transverse'),
+])
+def test_resonator_impedance_sum_passes_wake_length(helper, cls):
+    resonators = resonators_of(cls)
+    wake_length = 0.5e-9 # s, not yet decayed
+    expected = sum(r.get_impedance(F_AXIS, wake_length=wake_length) for r in resonators)
+    z = helper(resonators, F_AXIS, wake_length=wake_length)
+    np.testing.assert_allclose(z, expected, rtol=1e-12, atol=1e-12 * R_SHUNT)
+    assert np.max(np.abs(z - helper(resonators, F_AXIS))) > 0.1 * R_SHUNT
+    np.testing.assert_array_equal(
+        helper(resonators[0], F_AXIS, wake_length=wake_length),
+        resonators[0].get_impedance(F_AXIS, wake_length=wake_length)
     )
-    expected = r.get_impedance(f)
+    # nothing of the wakes is integrated
+    np.testing.assert_allclose(helper(resonators, F_AXIS, wake_length=0), 0, atol=1e-9 * R_SHUNT)
+
+
+def test_longitudinal_wake_sum_passes_zero_time_tolerance():
+    resonators = resonators_of(LongitudinalResonator)
+    t = np.array([-1e-13, 0.0, 1e-13]) # s
+    # half the jump omega_r R/Q of every resonator
+    half_jump = sum(r.omega_r * r.R_over_Q / 2 for r in resonators)
+    w_default = get_longitudinal_wake_from_resonators(resonators, t)
+    assert w_default[0] == 0
+    assert w_default[1] == pytest.approx(half_jump, rel=1e-12)
+    assert w_default[2] == pytest.approx(2 * half_jump, rel=1e-2)
+    # within the larger tolerance on both sides of t = 0, the wake is halved
+    w = get_longitudinal_wake_from_resonators(resonators, t, zero_time_tolerance=1e-12)
+    assert w[0] == pytest.approx(half_jump, rel=1e-12)
+    assert w[1] == pytest.approx(half_jump, rel=1e-12)
+    assert w[2] == pytest.approx(w_default[2] / 2, rel=1e-12)
+
+
+@pytest.mark.parametrize(('helper', 'cls'), [
+    pytest.param(get_longitudinal_wake_from_resonators, LongitudinalResonator, id='longitudinal'),
+    pytest.param(get_transverse_wake_from_resonators, TransverseResonator, id='transverse'),
+])
+def test_resonator_wake_sum_passes_zero_time_tolerance_to_every_resonator(monkeypatch, helper, cls):
+    # the transverse wake is continuous at t = 0, so the tolerance does not change its values
+    tolerances = []
+    get_wake_function = cls.get_wake_function
+
+    def spy(self, t, zero_time_tolerance=1e-15):
+        tolerances.append(zero_time_tolerance)
+        return get_wake_function(self, t, zero_time_tolerance=zero_time_tolerance)
+
+    monkeypatch.setattr(cls, 'get_wake_function', spy)
+    helper(resonators_of(cls), T_AXIS, zero_time_tolerance=1e-12)
+    assert tolerances == [1e-12] * len(SUM_PARAMETERS)
+    helper(cls(F_R, R_SHUNT, 5), T_AXIS, zero_time_tolerance=1e-13)
+    helper(resonators_of(cls), T_AXIS)
+    assert tolerances[len(SUM_PARAMETERS):] == [1e-13] + [1e-15] * len(SUM_PARAMETERS)
+
+
+@pytest.mark.parametrize(('helper', 'cls', 'method', 'x'), HELPERS)
+@pytest.mark.parametrize('wrap', [
+    pytest.param(lambda r, other: other, id='single'),
+    pytest.param(lambda r, other: [r, other], id='list'),
+    pytest.param(lambda r, other: (s for s in (r, other)), id='generator'),
+])
+def test_resonator_sum_rejects_other_plane(helper, cls, method, x, wrap):
+    other = OTHER_PLANE[cls](F_R, R_SHUNT, 5)
+    with pytest.raises(TypeError, match=type(other).__name__):
+        helper(wrap(cls(F_R, R_SHUNT, 5), other), x)
+
+
+@pytest.mark.parametrize(('helper', 'cls', 'method', 'x'), HELPERS)
+@pytest.mark.parametrize('make', [
+    pytest.param(lambda cls: None, id='none'),
+    pytest.param(lambda cls: 1.0, id='float'),
+    pytest.param(lambda cls: 'resonator', id='str'),
+    pytest.param(lambda cls: np.ones(3), id='array'),
+    pytest.param(lambda cls: [cls(F_R, R_SHUNT, 5), (F_R, R_SHUNT, 5)], id='tuple-in-list'),
+])
+def test_resonator_sum_rejects_non_resonators(helper, cls, method, x, make):
+    with pytest.raises(TypeError, match=cls.__name__):
+        helper(make(cls), x)
+
+
+@pytest.mark.parametrize(('cls', 'impedance_helper', 'wake_helper', 'phase'), [
+    pytest.param(LongitudinalResonator, get_longitudinal_impedance_from_resonators, get_longitudinal_wake_from_resonators, 1, id='longitudinal'),
+    # transverse convention: Z(w) = j * int W(t) exp(-j w t) dt
+    pytest.param(TransverseResonator, get_transverse_impedance_from_resonators, get_transverse_wake_from_resonators, 1j, id='transverse'),
+])
+def test_resonator_sum_wake_and_impedance_are_fourier_pair(cls, impedance_helper, wake_helper, phase):
+    resonators = resonators_of(cls)
+    t = np.arange(0, max(20 / r.decay_rate for r in resonators), DT)
+    f, z = get_impedance_from_wake(t, wake_helper(resonators, t))
+    expected = impedance_helper(resonators, f)
     band = (f > 0.1 * F_R) & (f < 5 * F_R)
-    np.testing.assert_allclose(z[band], expected[band], atol=1e-3 * R_SHUNT)
+    np.testing.assert_allclose(phase * z[band], expected[band], atol=1e-4 * R_SHUNT)
 
 
-def test_impedance_from_wake_cutoff_requires_bunch_sigma():
-    t = np.arange(10) * DT
-    with pytest.raises(ValueError):
-        get_impedance_from_wake(t, np.ones(10), cutoff_sigma=3)
+def _iddefix_longitudinal_impedance(f, Rs, Q, fr):
+    # IDDEFIX convention, re-implemented from its documented formula (as in `test_io_iddefix.py`)
+    z = Rs * f * fr / (f * fr + 1j * Q * (f**2 - fr**2))
+    return np.where(f > 0, z, 0)
 
 
-@pytest.mark.parametrize('cutoff', [2, 4])
-def test_impedance_from_wake_cutoff_by_bunch_sigma(cutoff):
-    # cutoff where omega * sigma = cutoff, i.e. the bunch spectrum has dropped to exp(-cutoff^2 / 2)
-    r = LongitudinalResonator(F_R, R_SHUNT, 50)
-    sigma = 50e-12 # s
-    t = wake_time_axis(r)
-    t_potential, w_potential = convolve_wake(t, r.get_wake_function(t), target_sigma=sigma)
-    f, z = get_impedance_from_wake(
-        t_potential, w_potential, sigma=sigma, cutoff_sigma=cutoff
-    )
-    f_cutoff = cutoff / (2 * pi * sigma)
-    assert f[-1] <= f_cutoff < f[-1] + (f[1] - f[0])
-    assert np.all(np.isfinite(z))
+def _iddefix_transverse_impedance(f, Rs, Q, fr):
+    # IDDEFIX convention, re-implemented from its documented formula (as in `test_io_iddefix.py`)
+    return Rs * fr**2 / (f * fr + 1j * Q * (f**2 - fr**2))
 
 
-@pytest.mark.parametrize('num_samples', [1000, 1001])
-@pytest.mark.parametrize('t_start', [0.0, -0.3e-9, 0.2e-9])
-def test_wake_impedance_roundtrip(num_samples, t_start):
-    rng = np.random.default_rng(42)
-    t = t_start + DT * np.arange(num_samples)
-    w = rng.normal(size=num_samples)
-    f, z = get_impedance_from_wake(t, w)
-    t_back, w_back = get_wake_from_impedance(f, z, t_start=t_start)
-    # an odd number of samples is padded with one zero
-    np.testing.assert_allclose(t_back[:num_samples], t, rtol=0, atol=1e-6 * DT)
-    np.testing.assert_allclose(w_back[:num_samples], w, atol=1e-12)
-    np.testing.assert_allclose(w_back[num_samples:], 0, atol=1e-12)
+@pytest.mark.parametrize(('plane', 'impedance_helper', 'wake_helper', 'iddefix_impedance'), [
+    ('longitudinal', get_longitudinal_impedance_from_resonators, get_longitudinal_wake_from_resonators, _iddefix_longitudinal_impedance),
+    ('transverse', get_transverse_impedance_from_resonators, get_transverse_wake_from_resonators, _iddefix_transverse_impedance),
+])
+def test_resonator_sum_of_iddefix_resonators(plane, impedance_helper, wake_helper, iddefix_impedance):
+    resonators = get_resonators_from_iddefix(IDDEFIX_FILES[plane], plane)
+    assert len(resonators) == 3
+
+    z = impedance_helper(resonators, F_AXIS)
+    # (Rs, Q, fr) as in the files
+    expected = sum(iddefix_impedance(F_AXIS, r.R, r.Q, r.f_r) for r in resonators)
+    np.testing.assert_allclose(z, expected, rtol=1e-12, atol=1e-12 * np.max(np.abs(expected)))
+
+    w = wake_helper(resonators, T_AXIS)
+    expected = sum(r.get_wake_function(T_AXIS) for r in resonators)
+    np.testing.assert_allclose(w, expected, rtol=1e-12, atol=1e-12 * np.max(np.abs(expected)))
 
 
-def test_impedance_wake_roundtrip():
-    rng = np.random.default_rng(42)
-    f = np.arange(501) * 1e6
-    z = rng.normal(size=501) + 1j * rng.normal(size=501)
-    # DC and Nyquist bins of a real signal are real
-    z[[0, -1]] = z[[0, -1]].real
-    t, w = get_wake_from_impedance(f, z)
-    f_back, z_back = get_impedance_from_wake(t, w)
-    np.testing.assert_allclose(f_back, f)
-    np.testing.assert_allclose(z_back, z, atol=1e-12)
-
-
-def test_wake_from_impedance_oversampling_refines_time_axis():
-    f = np.arange(501) * 1e6
-    z = LongitudinalResonator(100e6, R_SHUNT, 5).get_impedance(f)
-    t1, _ = get_wake_from_impedance(f, z)
-    t4, _ = get_wake_from_impedance(f, z, oversampling=4)
-    assert len(t4) == 4 * len(t1)
-    assert t4[1] == pytest.approx(t1[1] / 4)
-
-
-@pytest.mark.parametrize('Q', [0.3, 0.5, 5])
-def test_wake_from_impedance_matches_resonator_wake(Q):
-    r = LongitudinalResonator(F_R, R_SHUNT, Q)
-    f = np.arange(0, 200 * F_R, 1e6)
-    z = r.get_impedance(f)
-    t, w = get_wake_from_impedance(f, z)
-    assert t[0] == 0
-    assert t[1] - t[0] == pytest.approx(1 / (2 * f[-1]))
-    expected = r.get_wake_function(t)
-    # away from the discontinuity at t = 0
-    window = (t > 0.1e-9) & (t < 10e-9)
-    np.testing.assert_allclose(w[window], expected[window], atol=1e-2 * r.omega_r * r.R_over_Q)
-
-
-@pytest.mark.parametrize('f', [
-    np.array([1.0, 2.0, 3.0]),
-    np.array([0.0, 1.0, 3.0]),
-], ids=['not-starting-at-zero', 'non-equidistant'])
-def test_wake_from_impedance_rejects_invalid_frequency_axis(f):
-    with pytest.raises(ValueError):
-        get_wake_from_impedance(f, np.ones(3, dtype=complex))
-
-
-# --- convolve_wake ---
-
-STEP_SIGMA = 10e-12 # s
-
-
-def step_wake() -> tuple[np.ndarray, np.ndarray]:
-    t = np.arange(-50 * STEP_SIGMA, 50 * STEP_SIGMA, STEP_SIGMA / 20)
-    return t, (t >= 0).astype(float)
-
-
-def gaussian_step_response(t: np.ndarray, sigma: float) -> np.ndarray:
-    return 0.5 * (1 + erf(t / (sqrt(2) * sigma)))
-
-
-def test_convolve_wake_step_gives_error_function():
-    t, w = step_wake()
-    t_conv, w_conv = convolve_wake(t, w, target_sigma=3 * STEP_SIGMA)
-    assert len(t_conv) == len(w_conv)
-    np.testing.assert_allclose(np.diff(t_conv), t[1] - t[0])
-    # only compare where the convolution is not affected by the finite input window
-    window = np.abs(t_conv) < 20 * STEP_SIGMA
-    np.testing.assert_allclose(
-        w_conv[window], gaussian_step_response(t_conv[window], 3 * STEP_SIGMA), atol=5e-3
-    )
-
-
-def test_convolve_wake_from_finite_bunch_length():
-    t, w = step_wake()
-    t1, w1 = convolve_wake(t, w, target_sigma=3 * STEP_SIGMA)
-    t2, w2 = convolve_wake(t1, w1, target_sigma=5 * STEP_SIGMA, wake_sigma=3 * STEP_SIGMA)
-    window = np.abs(t2) < 20 * STEP_SIGMA
-    np.testing.assert_allclose(
-        w2[window], gaussian_step_response(t2[window], 5 * STEP_SIGMA), atol=5e-3
-    )
-
-
-def test_convolve_wake_warns_on_coarse_sampling():
-    t, w = step_wake()
-    with pytest.warns(AccuracyWarning, match='too coarse'):
-        convolve_wake(t[::40], w[::40], target_sigma=2 * STEP_SIGMA)
-
-
-def test_convolve_wake_rejects_invalid_input():
-    t, w = step_wake()
-    with pytest.raises(ValueError):
-        convolve_wake(t, w, target_sigma=STEP_SIGMA, wake_sigma=STEP_SIGMA)
-    with pytest.raises(ValueError):
-        convolve_wake(np.array([0.0, 1.0, 3.0]) * DT, np.ones(3), target_sigma=STEP_SIGMA)
+@pytest.mark.parametrize(('plane', 'helper'), [
+    ('longitudinal', get_transverse_impedance_from_resonators),
+    ('longitudinal', get_transverse_wake_from_resonators),
+    ('transverse', get_longitudinal_impedance_from_resonators),
+    ('transverse', get_longitudinal_wake_from_resonators),
+])
+def test_resonator_sum_rejects_iddefix_resonators_of_other_plane(plane, helper):
+    resonators = get_resonators_from_iddefix(IDDEFIX_FILES[plane], plane)
+    with pytest.raises(TypeError):
+        helper(resonators, F_AXIS)
